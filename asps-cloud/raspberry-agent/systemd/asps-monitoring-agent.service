@@ -1,0 +1,20 @@
+[Unit]
+Description=ASPS Monitoring Agent
+After=network.target asps-backend.service
+
+[Service]
+Type=simple
+User=asps
+Group=asps
+WorkingDirectory=/opt/asps-monitoring-agent
+Environment=ASPS_AGENT_CONFIG=/etc/asps-monitoring-agent/config.json
+Environment=ASPS_AGENT_STATE=/var/lib/asps-monitoring-agent
+ExecStart=/usr/bin/node /opt/asps-monitoring-agent/src/index.js
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

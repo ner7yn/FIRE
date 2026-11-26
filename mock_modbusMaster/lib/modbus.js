@@ -123,7 +123,7 @@ async function writeDetectors() {
     ) {
 
         const register =
-            0x36 + (address - 1) * 2;
+            0x40 + (address - 1) * 2;
 
         const detector =
             state.detectors[address];
@@ -177,7 +177,7 @@ async function readDetectors() {
     state.detectors = state.detectors || {};
     console.log("[MODBUS] Чтение детекторов от slave...");
     for (let address = 1; address <= 128; address++) {
-        const register = 0x36 + (address - 1) * 2;
+        const register = 0x40 + (address - 1) * 2;
         try {
             const result = await client.readHoldingRegisters(register, 1);
             const thresholdResult = await client.readHoldingRegisters(register + 1, 1);

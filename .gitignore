@@ -7,8 +7,18 @@ yarn-error.log*
 lerna-debug.log*
 
 mock_modbusMaster/package-lock.json
+asps-cloud/dashboard/package-lock.json
+asps-cloud/server/package-lock.json
+asps-cloud/raspberry-agent/local-config.json
+asps-cloud/raspberry-agent/.local-state/
+
+.env
+.env.example
+!.env.example
+!**/.env.example
 # Runtime data
 pids
+asps-cloud/*/node_modules
 *.pid
 *.seed
 *.pid.lock

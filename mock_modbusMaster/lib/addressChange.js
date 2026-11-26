@@ -73,8 +73,8 @@ async function handleAddressChange(
     console.log(`Detector moved ${oldAddress} -> ${newAddress}`);
 
     // Обновляем регистры Modbus: новый адрес — записываем данные, старый — очищаем
-    const regNew = 0x36 + (newAddress - 1) * 2;
-    const regOld = 0x36 + (oldAddress - 1) * 2;
+    const regNew = 0x40 + (newAddress - 1) * 2;
+    const regOld = 0x40 + (oldAddress - 1) * 2;
     const oldThreshold = detectorObj.threshold ?? 0;
 
     try {

@@ -1,0 +1,10 @@
+{
+  "serverUrl": "https://cloud.example.com",
+  "localApiUrl": "http://127.0.0.1:3000/internal/monitoring",
+  "intervals": {
+    "heartbeat": 10000,
+    "snapshot": 10000,
+    "systemMetrics": 60000,
+    "diskMetrics": 120000
+  }
+}
