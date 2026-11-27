@@ -6,6 +6,7 @@ After=network.target asps-backend.service
 Type=simple
 User=asps
 Group=asps
+SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/asps-monitoring-agent
 Environment=ASPS_AGENT_CONFIG=/etc/asps-monitoring-agent/config.json
 Environment=ASPS_AGENT_STATE=/var/lib/asps-monitoring-agent

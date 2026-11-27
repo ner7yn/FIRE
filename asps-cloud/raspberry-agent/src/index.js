@@ -2,10 +2,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const { execFile } = require("child_process");
+const { promisify } = require("util");
 
 const configPath = process.env.ASPS_AGENT_CONFIG || "/etc/asps-monitoring-agent/config.json";
 const stateDir = process.env.ASPS_AGENT_STATE || "/var/lib/asps-monitoring-agent";
 const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+const execFileAsync = promisify(execFile);
 const credentialsPath = path.join(stateDir, "credentials.json");
 const cursorsPath = path.join(stateDir, "cursors.json");
 const queuePath = path.join(stateDir, "queue.json");
@@ -66,9 +69,21 @@ function saveCredentials() {
   });
 }
 
-let cursors = readJson(cursorsPath, { lastConfirmedEventSequence: 0, lastConfirmedErrorSequence: 0 });
-let queue = readJson(queuePath, { events: [], errors: [] });
+let cursors = {
+  lastConfirmedEventSequence: 0,
+  lastConfirmedErrorSequence: 0,
+  agentErrorSequence: 0,
+  ...readJson(cursorsPath, {})
+};
+let queue = {
+  events: [],
+  errors: [],
+  agentErrors: [],
+  ...readJson(queuePath, {})
+};
+queue.agentErrors ||= [];
 const intervals = config.intervals || {};
+const recentAgentErrors = new Map();
 let stopped = false;
 
 async function fetchJson(url, options = {}) {
@@ -106,6 +121,134 @@ async function localGet(name) {
     return response.json();
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function redactErrorText(value) {
+  return String(value)
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(
+      /\b(password|passwd|token|secret|api[_-]?key)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1$2[REDACTED]"
+    );
+}
+
+async function readSystemJournal(args) {
+  const result = await execFileAsync("/usr/bin/journalctl", args, {
+    timeout: 20000,
+    maxBuffer: 16 * 1024 * 1024
+  });
+  const output = `${result.stdout || ""}\n${result.stderr || ""}`;
+  if (/insufficient permissions|permission denied/i.test(output)) {
+    throw new Error("Нет доступа к системному журналу; добавьте сервису группу systemd-journal");
+  }
+  return result.stdout;
+}
+
+function enqueueAgentErrors(errors) {
+  const queuedIds = new Set(queue.agentErrors.map((row) => row.id));
+  let added = false;
+  for (const error of errors) {
+    if (queuedIds.has(error.id)) continue;
+    const sequence = Math.max(Date.now(), Number(cursors.agentErrorSequence || 0) + 1);
+    cursors.agentErrorSequence = sequence;
+    queue.agentErrors.push({ ...error, sequence });
+    queuedIds.add(error.id);
+    added = true;
+  }
+  if (!added) return;
+  atomicWrite(queuePath, queue);
+  atomicWrite(cursorsPath, cursors);
+}
+
+function recordAgentError(task, error) {
+  const normalizedError = error instanceof Error ? error : new Error(String(error));
+  const message = redactErrorText(`${task}: ${normalizedError.message}`).slice(0, 2000);
+  const key = `${task}\u0000${message}`;
+  const now = Date.now();
+  if (now - (recentAgentErrors.get(key) || 0) < 300000) return;
+  recentAgentErrors.set(key, now);
+  enqueueAgentErrors([{
+    id: crypto.randomUUID(),
+    source: "raspberry-agent",
+    errorType: "AGENT_TASK_FAILURE",
+    message,
+    stack: normalizedError.stack ? redactErrorText(normalizedError.stack).slice(0, 8000) : null,
+    payload: { task },
+    eventTime: new Date(now).toISOString()
+  }]);
+}
+
+let collectingSystemJournal = false;
+async function collectSystemJournalErrors() {
+  if (collectingSystemJournal) return;
+  collectingSystemJournal = true;
+  try {
+    const args = [
+      "--priority=err",
+      "--output=json",
+      "--no-pager",
+      ...(cursors.raspberryJournalCursor
+        ? [`--after-cursor=${cursors.raspberryJournalCursor}`]
+        : [])
+    ];
+    let stdout;
+    try {
+      stdout = await readSystemJournal(args);
+    } catch (error) {
+      if (cursors.raspberryJournalCursor &&
+          /\bcursor\b/i.test(`${error.message} ${error.stderr || ""}`)) {
+        cursors.raspberryJournalCursor = null;
+        atomicWrite(cursorsPath, cursors);
+        stdout = await readSystemJournal([
+          "--priority=err",
+          "--output=json",
+          "--no-pager"
+        ]);
+      } else {
+        throw error;
+      }
+    }
+    const errors = [];
+    let newestCursor = null;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      const entry = JSON.parse(line);
+      const cursor = entry.__CURSOR;
+      if (typeof cursor !== "string" || !cursor) continue;
+      const priority = Number(entry.PRIORITY);
+      if (!Number.isInteger(priority) || priority < 0 || priority > 3) continue;
+      const realtime = Number(entry.__REALTIME_TIMESTAMP);
+      const eventTime = Number.isFinite(realtime)
+        ? new Date(Math.floor(realtime / 1000)).toISOString()
+        : new Date().toISOString();
+      const message = redactErrorText(typeof entry.MESSAGE === "string"
+        ? entry.MESSAGE
+        : JSON.stringify(entry.MESSAGE ?? "System journal error"));
+      errors.push({
+        id: crypto.createHash("sha256").update(cursor).digest("hex"),
+        source: String(entry._SYSTEMD_UNIT || entry.SYSLOG_IDENTIFIER || entry._COMM || "raspberry-system"),
+        errorType: `SYSTEMD_PRIORITY_${priority}`,
+        message: message.slice(0, 2000),
+        stack: null,
+        payload: {
+          priority,
+          unit: entry._SYSTEMD_UNIT || null,
+          identifier: entry.SYSLOG_IDENTIFIER || null,
+          pid: entry._PID || null
+        },
+        eventTime
+      });
+      newestCursor = cursor;
+    }
+
+    enqueueAgentErrors(errors);
+    if (newestCursor) {
+      cursors.raspberryJournalCursor = newestCursor;
+      atomicWrite(cursorsPath, cursors);
+    }
+  } finally {
+    collectingSystemJournal = false;
   }
 }
 
@@ -196,6 +339,19 @@ async function syncIncrement(name, endpoint, cursorKey) {
   }
 }
 
+async function syncAgentErrors() {
+  if (!queue.agentErrors.length) return;
+  const ack = await fetchJson(`${config.serverUrl}/api/agent/v1/errors`, {
+    method: "POST",
+    body: JSON.stringify({ rows: queue.agentErrors.slice(0, 500) })
+  });
+  const confirmed = Number(ack.confirmedSequence || 0);
+  if (confirmed > 0) {
+    queue.agentErrors = queue.agentErrors.filter((row) => row.sequence > confirmed);
+    atomicWrite(queuePath, queue);
+  }
+}
+
 async function report() {
   const snapshot = await localGet("snapshot");
   if (useMacGeneratedName && snapshot.device?.nameSource !== "custom") {
@@ -247,6 +403,13 @@ async function enroll() {
     return;
   }
   if (result.token) {
+    cursors = {
+      ...cursors,
+      lastConfirmedEventSequence: 0,
+      lastConfirmedErrorSequence: 0,
+      raspberryJournalCursor: null
+    };
+    atomicWrite(cursorsPath, cursors);
     agentToken = result.token;
     saveCredentials();
     console.log(`[AGENT] Enrollment approved; token saved for ${deviceId}`);
@@ -259,31 +422,67 @@ function jitter(base) {
   return base * (0.8 + Math.random() * 0.4);
 }
 
-async function safeRun(task) {
+async function safeRun(task, taskName = "agent task") {
   try { await task(); } catch (error) {
     console.error(`[AGENT] ${error.message}`);
+    try {
+      recordAgentError(taskName, error);
+    } catch (recordError) {
+      console.error(`[AGENT] Could not queue error report: ${recordError.message}`);
+    }
   }
 }
 
 async function tick() {
   if (!agentToken) {
-    if (!enrollmentRejected) await safeRun(enroll);
+    if (!enrollmentRejected) await safeRun(enroll, "enrollment");
     return;
   }
-  await safeRun(report);
-  await safeRun(() => syncIncrement(`events?after=${cursors.lastConfirmedEventSequence}&limit=500`, "events", "lastConfirmedEventSequence"));
-  await safeRun(() => syncIncrement(`errors?after=${cursors.lastConfirmedErrorSequence}&limit=500`, "errors", "lastConfirmedErrorSequence"));
+  await safeRun(report, "cloud report");
+  await safeRun(syncAgentErrors, "agent error sync");
+  await safeRun(() => syncIncrement(`events?after=${cursors.lastConfirmedEventSequence}&limit=500`, "events", "lastConfirmedEventSequence"), "event sync");
+  await safeRun(() => syncIncrement(`errors?after=${cursors.lastConfirmedErrorSequence}&limit=500`, "errors", "lastConfirmedErrorSequence"), "backend error sync");
 }
 
 const heartbeat = setInterval(tick, jitter(Number(intervals.heartbeat || 30000)));
-const diskInterval = setInterval(async () => safeRun(report), jitter(Number(intervals.diskMetrics || 300000)));
+const diskInterval = setInterval(
+  async () => safeRun(report, "cloud report"),
+  jitter(Number(intervals.diskMetrics || 300000))
+);
+const journalInterval = setInterval(
+  () => safeRun(collectSystemJournalErrors, "system journal"),
+  60000
+);
+safeRun(collectSystemJournalErrors, "system journal");
 tick();
+
+process.on("uncaughtException", (error) => {
+  console.error(`[AGENT] Uncaught exception: ${error.message}`);
+  try {
+    recordAgentError("uncaught exception", error);
+  } catch (recordError) {
+    console.error(`[AGENT] Could not queue uncaught exception: ${recordError.message}`);
+  }
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const error = reason instanceof Error ? reason : new Error(String(reason));
+  console.error(`[AGENT] Unhandled rejection: ${error.message}`);
+  try {
+    recordAgentError("unhandled rejection", error);
+  } catch (recordError) {
+    console.error(`[AGENT] Could not queue unhandled rejection: ${recordError.message}`);
+  }
+  process.exit(1);
+});
 
 async function shutdown(signal) {
   if (stopped) return;
   stopped = true;
   clearInterval(heartbeat);
   clearInterval(diskInterval);
+  clearInterval(journalInterval);
   atomicWrite(cursorsPath, cursors);
   atomicWrite(queuePath, queue);
   console.log(`[AGENT] Stopped by ${signal}`);

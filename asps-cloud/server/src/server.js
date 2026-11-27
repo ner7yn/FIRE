@@ -23,6 +23,16 @@ function hashToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+function deviceLiveStatusSql(statusColumn, lastSeenColumn, thresholdParameter) {
+  return `CASE
+    WHEN ${statusColumn}='pending' THEN 'pending'
+    WHEN ${statusColumn}='rejected' THEN 'rejected'
+    WHEN ${statusColumn}='approved' AND ${lastSeenColumn} IS NULL THEN 'approved'
+    WHEN ${lastSeenColumn} >= NOW() - (${thresholdParameter} * INTERVAL '1 minute') THEN 'online'
+    ELSE 'offline'
+  END`;
+}
+
 function auth(req, res, next) {
   const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
   try {
@@ -268,15 +278,15 @@ app.get("/api/devices", auth, async (req, res) => {
   const threshold = Number(process.env.OFFLINE_THRESHOLD_MINUTES || 5);
   try {
     const result = await pool.query(
-    `SELECT id, device_code, name, status, last_seen, sensor_count, faulty_sensor_count, cpu_usage, ram_used,
-     CASE
-       WHEN status='pending' THEN 'pending'
-       WHEN status='rejected' THEN 'rejected'
-       WHEN status='approved' AND last_seen IS NULL THEN 'approved'
-       WHEN last_seen >= NOW() - ($3 * INTERVAL '1 minute') THEN 'online'
-       ELSE 'offline'
-     END AS live_status
-     FROM devices ORDER BY (status='pending') DESC, (status='rejected') ASC, last_seen DESC NULLS LAST LIMIT $1 OFFSET $2`,
+    `SELECT d.id, d.device_code, d.name, d.status AS enrollment_status,
+       current_status.status, current_status.status AS live_status, d.last_seen,
+       d.sensor_count, d.faulty_sensor_count, d.cpu_usage, d.ram_used
+     FROM devices d
+     CROSS JOIN LATERAL (
+       SELECT ${deviceLiveStatusSql("d.status", "d.last_seen", "$3")} AS status
+     ) current_status
+     ORDER BY (d.status='pending') DESC, (d.status='rejected') ASC, d.last_seen DESC NULLS LAST
+     LIMIT $1 OFFSET $2`,
       [limit, offset, threshold]
     );
     res.json({ rows: result.rows, limit, offset });
@@ -287,13 +297,20 @@ app.get("/api/devices", auth, async (req, res) => {
 });
 
 app.get("/api/devices/:id", auth, async (req, res) => {
+  const threshold = Number(process.env.OFFLINE_THRESHOLD_MINUTES || 5);
   const result = await pool.query(
-    `SELECT id, device_code, name, site, status, last_seen, asps_version, agent_version,
-       cpu_usage, ram_total, ram_used, ram_free, cpu_temperature, disk_total, disk_used,
-       disk_free, disk_usage, uptime_seconds, sensor_count, active_sensor_count,
-       faulty_sensor_count, controller_count, snapshot, agent_token_revoked_at, created_at, updated_at
-     FROM devices WHERE id=$1`,
-    [req.params.id]
+    `SELECT d.id, d.device_code, d.name, d.site, d.status AS enrollment_status,
+       current_status.status, current_status.status AS live_status, d.last_seen,
+       d.asps_version, d.agent_version, d.cpu_usage, d.ram_total, d.ram_used, d.ram_free,
+       d.cpu_temperature, d.disk_total, d.disk_used, d.disk_free, d.disk_usage,
+       d.uptime_seconds, d.sensor_count, d.active_sensor_count, d.faulty_sensor_count,
+       d.controller_count, d.snapshot, d.agent_token_revoked_at, d.created_at, d.updated_at
+     FROM devices d
+     CROSS JOIN LATERAL (
+       SELECT ${deviceLiveStatusSql("d.status", "d.last_seen", "$2")} AS status
+     ) current_status
+     WHERE d.id=$1`,
+    [req.params.id, threshold]
   );
   if (!result.rows[0]) return res.status(404).json({ message: "Устройство не найдено" });
   res.json(result.rows[0]);
@@ -343,13 +360,59 @@ app.get("/api/devices/:id/metrics", auth, async (req, res) => {
 
 app.get("/api/devices/:id/events", auth, async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
-  const result = await pool.query("SELECT * FROM device_events WHERE device_id=$1 ORDER BY event_time DESC LIMIT $2", [req.params.id, limit]);
+  const { afterSequence, beforeSequence } = req.query;
+  const orderBySequence = req.query.order === "sequence";
+  if ((afterSequence !== undefined && beforeSequence !== undefined) ||
+      [afterSequence, beforeSequence].some((sequence) => sequence !== undefined && !/^\d+$/.test(String(sequence)))) {
+    return res.status(400).json({ message: "Некорректный курсор журнала" });
+  }
+  const cursor = afterSequence ?? beforeSequence;
+  if (cursor !== undefined) {
+    const comparison = afterSequence !== undefined ? ">" : "<";
+    const direction = afterSequence !== undefined ? "ASC" : "DESC";
+    const result = await pool.query(
+      `SELECT * FROM device_events
+       WHERE device_id=$1 AND event_sequence ${comparison} $2::bigint
+       ORDER BY event_sequence ${direction}
+       LIMIT $3`,
+      [req.params.id, String(cursor), limit]
+    );
+    return res.json({ rows: result.rows });
+  }
+  const result = await pool.query(
+    `SELECT * FROM device_events WHERE device_id=$1
+     ORDER BY ${orderBySequence ? "event_sequence DESC" : "event_time DESC"} LIMIT $2`,
+    [req.params.id, limit]
+  );
   res.json({ rows: result.rows });
 });
 
 app.get("/api/devices/:id/errors", auth, async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
-  const result = await pool.query("SELECT * FROM device_errors WHERE device_id=$1 ORDER BY event_time DESC LIMIT $2", [req.params.id, limit]);
+  const { afterSequence, beforeSequence } = req.query;
+  const orderBySequence = req.query.order === "sequence";
+  if ((afterSequence !== undefined && beforeSequence !== undefined) ||
+      [afterSequence, beforeSequence].some((sequence) => sequence !== undefined && !/^\d+$/.test(String(sequence)))) {
+    return res.status(400).json({ message: "Некорректный курсор журнала" });
+  }
+  const cursor = afterSequence ?? beforeSequence;
+  if (cursor !== undefined) {
+    const comparison = afterSequence !== undefined ? ">" : "<";
+    const direction = afterSequence !== undefined ? "ASC" : "DESC";
+    const result = await pool.query(
+      `SELECT * FROM device_errors
+       WHERE device_id=$1 AND error_sequence ${comparison} $2::bigint
+       ORDER BY error_sequence ${direction}
+       LIMIT $3`,
+      [req.params.id, String(cursor), limit]
+    );
+    return res.json({ rows: result.rows });
+  }
+  const result = await pool.query(
+    `SELECT * FROM device_errors WHERE device_id=$1
+     ORDER BY ${orderBySequence ? "error_sequence DESC" : "event_time DESC"} LIMIT $2`,
+    [req.params.id, limit]
+  );
   res.json({ rows: result.rows });
 });
 
