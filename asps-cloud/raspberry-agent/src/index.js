@@ -272,7 +272,7 @@ async function getSystemMetrics() {
     const thermal = fs.readFileSync("/sys/class/thermal/thermal_zone0/temp", "utf8");
     const milliDegrees = Number(thermal.trim());
     if (Number.isFinite(milliDegrees)) cpuTemperature = milliDegrees / 1000;
-  } catch {}
+  } catch { }
   return {
     cpuUsage: null,
     ramTotal,
@@ -306,9 +306,24 @@ function cpuUsage() {
 }
 
 async function syncIncrement(name, endpoint, cursorKey) {
-  const response = await localGet(name);
   const key = name.startsWith("events") ? "events" : "errors";
-  const responseRows = Array.isArray(response[key]) ? response[key] : [];
+  const base = name.split("?")[0];
+  let response = await localGet(name);
+  let responseRows = Array.isArray(response[key]) ? response[key] : [];
+  const cursor = Number(cursors[cursorKey]) || 0;
+  if (!responseRows.length && cursor > 0) {
+    // The local journal may have been recreated or restored, leaving the saved
+    // cursor ahead of the local sequence. Rewind it, otherwise new rows never
+    // match after=...; the cloud deduplicates by uid, so resending is safe.
+    const probe = await localGet(`${base}?after=${Math.max(cursor - 1, 0)}&limit=1`);
+    if (Array.isArray(probe[key]) && probe[key].length === 0) {
+      console.warn(`[AGENT] ${key} cursor ${cursor} is ahead of local sequence; resetting cursor`);
+      cursors[cursorKey] = 0;
+      atomicWrite(cursorsPath, cursors);
+      response = await localGet(name.replace(/([?&])after=\d+/, "$1after=0"));
+      responseRows = Array.isArray(response[key]) ? response[key] : [];
+    }
+  }
   const unmapped = responseRows.map((row) => ({
     id: row.id,
     sequence: row.sequence,
@@ -336,6 +351,7 @@ async function syncIncrement(name, endpoint, cursorKey) {
     queue[key] = queue[key].filter((row) => row.sequence > confirmed);
     atomicWrite(cursorsPath, cursors);
     atomicWrite(queuePath, queue);
+    console.log(`[AGENT] ${key} synced up to sequence ${confirmed}`);
   }
 }
 
