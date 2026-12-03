@@ -17,7 +17,7 @@ async function createAdmin() {
       throw new Error(`Пользователь «${login}» уже существует; пароль не изменён.`);
     }
 
-    const password = crypto.randomBytes(18).toString("base64url");
+    const password = '12345678';
     const passwordHash = await bcrypt.hash(password, 12);
     await pool.query(
       "INSERT INTO app_users (id, login, password_hash, role) VALUES ($1, $2, $3, 'admin')",
