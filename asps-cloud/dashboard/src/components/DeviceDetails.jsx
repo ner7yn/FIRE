@@ -1,3 +1,4 @@
+import { useState } from "react";
 import Fact from "./Fact";
 import Journal from "./Journal";
 import MetricChart from "./MetricChart";
@@ -20,8 +21,13 @@ export default function DeviceDetails({
   journal,
   journalFilter,
   onJournalFilterChange,
+  onUploadFirmware,
   onRefresh
 }) {
+  const [firmwareUploading, setFirmwareUploading] = useState(false);
+  const [firmwareMessage, setFirmwareMessage] = useState("");
+  const [firmwareError, setFirmwareError] = useState(false);
+
   if (!device) {
     return (
       <section className="grid min-h-[420px] content-center justify-items-center gap-2 rounded-xl border border-[#e7ebf2] bg-white px-5 py-10 text-center text-xs text-[#8b95a5] shadow-sm">
@@ -90,6 +96,46 @@ export default function DeviceDetails({
             <Fact label="Ошибки датчиков" value={device.faulty_sensor_count ?? 0} />
             <Fact label="Версия ASPS" value={device.asps_version || "—"} />
             <Fact label="Работает" value={latestMetric?.uptime_seconds != null ? `${Math.floor(latestMetric.uptime_seconds / 3600)} ч` : "—"} />
+          </div>
+
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e7ebf2] bg-[#f8faff] p-3">
+            <div className="min-w-0">
+              <h3 className="mb-1 text-xs font-semibold">Прошивка Raspberry Pi</h3>
+              <p className="m-0 text-[10px] text-[#748096]">
+                Только администратор · до 128 МБ · файл на Raspberry будет удалён через 5 минут. STM не прошивается.
+              </p>
+              {firmwareMessage && (
+                <p className={`mb-0 mt-1 break-all text-[10px] ${firmwareError ? "text-[#a94442]" : "text-[#28704f]"}`} role={firmwareError ? "alert" : "status"}>{firmwareMessage}</p>
+              )}
+            </div>
+            <label className={`inline-flex min-h-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-[#2e63d3] px-3 text-xs font-semibold text-white hover:bg-[#2456bd] ${firmwareUploading ? "cursor-wait opacity-60" : ""}`}>
+              {firmwareUploading ? "Загрузка…" : "Загрузить файл"}
+              <input
+                className="sr-only"
+                type="file"
+                disabled={firmwareUploading}
+                onChange={async (event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!file) return;
+                  setFirmwareUploading(true);
+                  setFirmwareMessage("");
+                  setFirmwareError(false);
+                  try {
+                    if (file.size === 0 || file.size > 128 * 1024 * 1024) {
+                      throw new Error("Размер файла должен быть от 1 байта до 128 МБ");
+                    }
+                    await onUploadFirmware(file);
+                    setFirmwareMessage(`${file.name}: файл отправлен в Cloud, ожидается Raspberry.`);
+                  } catch (error) {
+                    setFirmwareMessage(error.message || "Не удалось загрузить файл");
+                    setFirmwareError(true);
+                  } finally {
+                    setFirmwareUploading(false);
+                  }
+                }}
+              />
+            </label>
           </div>
 
           <div className="mb-3 flex items-center justify-between gap-3">

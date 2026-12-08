@@ -31,6 +31,22 @@ sudo systemctl enable --now asps-monitoring-agent
 
 После запуска откройте Cloud Dashboard и проверьте ожидающее устройство по его MAC/имени, затем нажмите «Одобрить». Agent сам получит токен и сохранит его; никакого общего enrollment-секрета в образе нет. MAC сам по себе не является доказательством личности, поэтому подтверждайте только свои устройства.
 
+## Доставка файла прошивки на Raspberry Pi
+
+После миграции Cloud авторизованный администратор может открыть устройство в Dashboard и загрузить файл в блоке «Прошивка Raspberry Pi». Размер файла — до 128 МБ. Cloud сохраняет файл в PostgreSQL, а Agent забирает его при следующем подключении, проверяет SHA-256 и сохраняет в `$ASPS_AGENT_STATE/firmware/` (по умолчанию `/var/lib/asps-monitoring-agent/firmware/`). После сохранения на Raspberry Agent подтверждает получение, а в журнале устройства появляется событие «Появилась новая прошивка: …». Файл автоматически удаляется с Raspberry через пять минут после сохранения. Прошивка STM через Raspberry на этом этапе не выполняется.
+
+Чтобы включить эту возможность, обновите Cloud Server, Dashboard, локальный Backend и Raspberry Agent. Примените обе миграции:
+
+```bash
+# Cloud database
+(cd asps-cloud/server && npm run migrate)
+
+# Local Backend database on the Raspberry Pi
+(cd backend && npm run migrate)
+```
+
+Для доставки событий Agent должен иметь доступ к локальному Monitoring API Backend (`localApiUrl`). Если Cloud или локальный Backend временно недоступен, незавершённое подтверждение/событие сохраняется в очереди Agent и повторяется позже. Загружать файлы могут только пользователи Cloud с ролью администратора.
+
 ## Cloud
 
 ```bash

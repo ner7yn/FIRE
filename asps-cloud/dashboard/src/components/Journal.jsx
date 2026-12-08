@@ -8,7 +8,8 @@ const tones = {
   ACK: "ack",
   SYSTEM: "system",
   USER_ACTION: "userAction",
-  RESTORE: "restore"
+  RESTORE: "restore",
+  FIRMWARE_RECEIVED: "system"
 };
 
 const toneStyles = {
@@ -62,10 +63,13 @@ export default function Journal({ entries, filter, onFilterChange }) {
           tabIndex={0}
         >
           {entries.map((entry) => {
-            const eventType = entry.error_type || entry.event_type || entry.type || "Запись";
+            const rawEventType = entry.error_type || entry.event_type || entry.type || "Запись";
+            const eventType = String(rawEventType).toUpperCase() === "FIRMWARE_RECEIVED"
+              ? "Прошивка"
+              : rawEventType;
             const tone = entry.kind === "error"
               ? "error"
-              : tones[String(eventType).toUpperCase()] || "default";
+              : tones[String(rawEventType).toUpperCase()] || "default";
             const styles = toneStyles[tone];
             return (
               <article key={`${entry.kind}-${entry.id}`} className="grid grid-cols-[2px_minmax(0,1fr)] gap-3 border-t border-[#f0f2f6] px-0.5 py-3">

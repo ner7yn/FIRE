@@ -4,6 +4,8 @@ const path = require("path");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
+const { Readable, Transform } = require("stream");
+const { pipeline } = require("stream/promises");
 
 const configPath = process.env.ASPS_AGENT_CONFIG || "/etc/asps-monitoring-agent/config.json";
 const stateDir = process.env.ASPS_AGENT_STATE || "/var/lib/asps-monitoring-agent";
@@ -12,7 +14,9 @@ const execFileAsync = promisify(execFile);
 const credentialsPath = path.join(stateDir, "credentials.json");
 const cursorsPath = path.join(stateDir, "cursors.json");
 const queuePath = path.join(stateDir, "queue.json");
+const firmwareDir = path.join(stateDir, "firmware");
 fs.mkdirSync(stateDir, { recursive: true, mode: 0o750 });
+fs.mkdirSync(firmwareDir, { recursive: true, mode: 0o750 });
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
@@ -82,6 +86,8 @@ let queue = {
   ...readJson(queuePath, {})
 };
 queue.agentErrors ||= [];
+queue.firmwareReceipts ||= [];
+queue.firmwareFiles ||= [];
 const intervals = config.intervals || {};
 const recentAgentErrors = new Map();
 let stopped = false;
@@ -119,6 +125,24 @@ async function localGet(name) {
     const response = await fetch(`${config.localApiUrl}/${name}`, { signal: controller.signal });
     if (!response.ok) throw new Error(`Local API HTTP ${response.status}`);
     return response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function localPost(name, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(`${config.localApiUrl}/${name}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`Local API HTTP ${response.status}: ${text.slice(0, 300)}`);
+    return text ? JSON.parse(text) : {};
   } finally {
     clearTimeout(timer);
   }
@@ -368,6 +392,191 @@ async function syncAgentErrors() {
   }
 }
 
+const MAX_FIRMWARE_SIZE = 128 * 1024 * 1024;
+const FIRMWARE_RETENTION_MS = 5 * 60 * 1000;
+let syncingFirmware = false;
+const firmwareCleanupTimers = new Map();
+
+function scheduleFirmwareCleanup(file) {
+  const previous = firmwareCleanupTimers.get(file.updateId);
+  if (previous) clearTimeout(previous);
+  const delay = Math.max(0, Number(file.deleteAt) - Date.now());
+  const timer = setTimeout(() => {
+    firmwareCleanupTimers.delete(file.updateId);
+    safeRun(cleanupExpiredFirmware, "firmware cleanup");
+  }, delay);
+  firmwareCleanupTimers.set(file.updateId, timer);
+}
+
+function isValidFirmwareMetadata(update) {
+  return update &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(update.id) &&
+    typeof update.fileName === "string" &&
+    update.fileName.length > 0 &&
+    Buffer.byteLength(update.fileName, "utf8") <= 255 &&
+    !/[\\/\u0000-\u001f\u007f]/.test(update.fileName) &&
+    Number.isSafeInteger(update.size) &&
+    update.size > 0 &&
+    update.size <= MAX_FIRMWARE_SIZE &&
+    /^[a-f0-9]{64}$/i.test(update.sha256);
+}
+
+function getFirmwareLocalName(update) {
+  const extension = path.extname(update.fileName).toLowerCase();
+  return `${update.id}${/^\.[a-z0-9]{1,10}$/.test(extension) ? extension : ".firmware"}`;
+}
+
+async function downloadFirmware(update) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+  const temporaryPath = path.join(firmwareDir, `${update.id}.${crypto.randomUUID()}.tmp`);
+  const localName = getFirmwareLocalName(update);
+  const destinationPath = path.join(firmwareDir, localName);
+  const hash = crypto.createHash("sha256");
+  let downloadedBytes = 0;
+  try {
+    const response = await fetch(
+      `${config.serverUrl}/api/agent/v1/firmware/${encodeURIComponent(update.id)}/download`,
+      {
+        headers: {
+          authorization: `Bearer ${agentToken}`,
+          "x-device-code": deviceId
+        },
+        signal: controller.signal
+      }
+    );
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(`Firmware download HTTP ${response.status}: ${text.slice(0, 300)}`);
+    }
+    if (!response.body) throw new Error("Cloud вернул пустой поток прошивки");
+
+    const verifier = new Transform({
+      transform(chunk, _encoding, callback) {
+        downloadedBytes += chunk.length;
+        if (downloadedBytes > update.size || downloadedBytes > MAX_FIRMWARE_SIZE) {
+          callback(new Error("Размер загруженной прошивки превышает ожидаемый"));
+          return;
+        }
+        hash.update(chunk);
+        callback(null, chunk);
+      }
+    });
+    await pipeline(
+      Readable.fromWeb(response.body),
+      verifier,
+      fs.createWriteStream(temporaryPath, { flags: "wx", mode: 0o600 })
+    );
+    const actualHash = hash.digest("hex");
+    if (downloadedBytes !== update.size || actualHash !== update.sha256.toLowerCase()) {
+      throw new Error("Контрольная сумма или размер прошивки не совпадает");
+    }
+    fs.renameSync(temporaryPath, destinationPath);
+    return { localName, path: destinationPath };
+  } catch (error) {
+    try { fs.unlinkSync(temporaryPath); } catch (cleanupError) {
+      if (cleanupError.code !== "ENOENT") throw cleanupError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function flushFirmwareReceipts() {
+  for (const receipt of queue.firmwareReceipts) {
+    try {
+      await localPost("firmware-received", receipt);
+      queue.firmwareReceipts = queue.firmwareReceipts.filter((item) => item.updateId !== receipt.updateId);
+      atomicWrite(queuePath, queue);
+    } catch (error) {
+      console.error(`[AGENT] Could not add firmware event to local journal: ${error.message}`);
+    }
+  }
+}
+
+async function cleanupExpiredFirmware() {
+  const retained = [];
+  for (const file of queue.firmwareFiles) {
+    if (Date.now() < Number(file.deleteAt)) {
+      retained.push(file);
+      continue;
+    }
+    if (path.basename(file.localName) !== file.localName) {
+      recordAgentError("firmware cleanup", new Error("Некорректный путь сохранён в очереди прошивок"));
+      retained.push(file);
+      continue;
+    }
+    try {
+      await fs.promises.unlink(path.join(firmwareDir, file.localName));
+      const timer = firmwareCleanupTimers.get(file.updateId);
+      if (timer) clearTimeout(timer);
+      firmwareCleanupTimers.delete(file.updateId);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        recordAgentError("firmware cleanup", error);
+        retained.push(file);
+      } else {
+        const timer = firmwareCleanupTimers.get(file.updateId);
+        if (timer) clearTimeout(timer);
+        firmwareCleanupTimers.delete(file.updateId);
+      }
+    }
+  }
+  if (retained.length !== queue.firmwareFiles.length) {
+    queue.firmwareFiles = retained;
+    atomicWrite(queuePath, queue);
+  }
+}
+
+async function syncFirmware() {
+  if (syncingFirmware || !agentToken) return;
+  syncingFirmware = true;
+  try {
+    await cleanupExpiredFirmware();
+    await flushFirmwareReceipts();
+
+    const response = await fetchJson(`${config.serverUrl}/api/agent/v1/firmware/pending`);
+    const update = response.update;
+    if (!update) return;
+    if (!isValidFirmwareMetadata(update)) {
+      throw new Error("Cloud вернул некорректные данные прошивки");
+    }
+
+    let localFile = queue.firmwareFiles.find((file) => file.updateId === update.id);
+    if (!localFile || !fs.existsSync(path.join(firmwareDir, localFile.localName))) {
+      const downloaded = await downloadFirmware(update);
+      localFile = {
+        updateId: update.id,
+        localName: downloaded.localName,
+        deleteAt: Date.now() + FIRMWARE_RETENTION_MS
+      };
+      queue.firmwareFiles = queue.firmwareFiles.filter((file) => file.updateId !== update.id);
+      queue.firmwareFiles.push(localFile);
+      scheduleFirmwareCleanup(localFile);
+      if (!queue.firmwareReceipts.some((receipt) => receipt.updateId === update.id)) {
+        queue.firmwareReceipts.push({
+          updateId: update.id,
+          fileName: update.fileName,
+          size: update.size,
+          sha256: update.sha256.toLowerCase()
+        });
+      }
+      atomicWrite(queuePath, queue);
+      console.log(`[AGENT] Firmware saved to ${path.join(firmwareDir, localFile.localName)}`);
+      await flushFirmwareReceipts();
+    }
+
+    await fetchJson(`${config.serverUrl}/api/agent/v1/firmware/${encodeURIComponent(update.id)}/received`, {
+      method: "POST",
+      body: JSON.stringify({ size: update.size, sha256: update.sha256.toLowerCase() })
+    });
+    console.log(`[AGENT] Firmware receipt confirmed by Cloud: ${update.fileName}`);
+  } finally {
+    syncingFirmware = false;
+  }
+}
+
 async function report() {
   const snapshot = await localGet("snapshot");
   if (useMacGeneratedName && snapshot.device?.nameSource !== "custom") {
@@ -456,6 +665,7 @@ async function tick() {
   }
   await safeRun(report, "cloud report");
   await safeRun(syncAgentErrors, "agent error sync");
+  await safeRun(syncFirmware, "firmware delivery");
   await safeRun(() => syncIncrement(`events?after=${cursors.lastConfirmedEventSequence}&limit=500`, "events", "lastConfirmedEventSequence"), "event sync");
   await safeRun(() => syncIncrement(`errors?after=${cursors.lastConfirmedErrorSequence}&limit=500`, "errors", "lastConfirmedErrorSequence"), "backend error sync");
 }
@@ -468,6 +678,11 @@ const diskInterval = setInterval(
 const journalInterval = setInterval(
   () => safeRun(collectSystemJournalErrors, "system journal"),
   60000
+);
+for (const file of queue.firmwareFiles) scheduleFirmwareCleanup(file);
+const firmwareCleanupInterval = setInterval(
+  () => safeRun(cleanupExpiredFirmware, "firmware cleanup"),
+  15000
 );
 safeRun(collectSystemJournalErrors, "system journal");
 tick();
@@ -499,6 +714,9 @@ async function shutdown(signal) {
   clearInterval(heartbeat);
   clearInterval(diskInterval);
   clearInterval(journalInterval);
+  clearInterval(firmwareCleanupInterval);
+  for (const timer of firmwareCleanupTimers.values()) clearTimeout(timer);
+  firmwareCleanupTimers.clear();
   atomicWrite(cursorsPath, cursors);
   atomicWrite(queuePath, queue);
   console.log(`[AGENT] Stopped by ${signal}`);

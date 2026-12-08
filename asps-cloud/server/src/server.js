@@ -8,6 +8,7 @@ const { Pool } = require("pg");
 const { v4: uuid } = require("uuid");
 
 const app = express();
+const MAX_FIRMWARE_SIZE = 128 * 1024 * 1024;
 if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL не задан. Создайте server/.env на основе server/.env.example.");
 }
@@ -41,6 +42,23 @@ function auth(req, res, next) {
   } catch {
     res.status(401).json({ message: "Требуется авторизация" });
   }
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user.role !== "admin") {
+    return res.status(403).json({ message: "Только администратор может загружать прошивки" });
+  }
+  next();
+}
+
+function parseFirmwareBody(req, res, next) {
+  express.raw({ type: "application/octet-stream", limit: MAX_FIRMWARE_SIZE })(req, res, (error) => {
+    if (error?.type === "entity.too.large") {
+      return res.status(413).json({ message: "Размер прошивки не должен превышать 128 МБ" });
+    }
+    if (error) return res.status(400).json({ message: "Не удалось прочитать файл прошивки" });
+    next();
+  });
 }
 
 async function findDeviceByToken(req, res) {
@@ -241,11 +259,143 @@ app.post("/api/agent/v1/errors", async (req, res) => {
     ]);
 });
 
+app.get("/api/agent/v1/firmware/pending", async (req, res) => {
+  const device = await findDeviceByToken(req, res);
+  if (!device) return;
+  const result = await pool.query(
+    `SELECT id, file_name, file_size, sha256, created_at
+     FROM firmware_updates
+     WHERE device_id=$1 AND status='pending'
+     ORDER BY created_at, id
+     LIMIT 1`,
+    [device.id]
+  );
+  const update = result.rows[0];
+  res.json({
+    update: update ? {
+      id: update.id,
+      fileName: update.file_name,
+      size: Number(update.file_size),
+      sha256: update.sha256,
+      uploadedAt: update.created_at
+    } : null
+  });
+});
+
+app.get("/api/agent/v1/firmware/:id/download", async (req, res) => {
+  const device = await findDeviceByToken(req, res);
+  if (!device) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    return res.status(400).json({ message: "Некорректный идентификатор прошивки" });
+  }
+  const result = await pool.query(
+    `SELECT file_name, file_size, sha256, content
+     FROM firmware_updates
+     WHERE id=$1 AND device_id=$2 AND status='pending'`,
+    [req.params.id, device.id]
+  );
+  const update = result.rows[0];
+  if (!update) return res.status(404).json({ message: "Ожидающая прошивка не найдена" });
+  res.set({
+    "Content-Type": "application/octet-stream",
+    "Content-Length": update.file_size,
+    "X-Firmware-Sha256": update.sha256,
+    "Cache-Control": "no-store"
+  });
+  res.send(update.content);
+});
+
+app.post("/api/agent/v1/firmware/:id/received", async (req, res) => {
+  const device = await findDeviceByToken(req, res);
+  if (!device) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    return res.status(400).json({ message: "Некорректный идентификатор прошивки" });
+  }
+  const size = Number(req.body?.size);
+  const sha256 = String(req.body?.sha256 || "").toLowerCase();
+  if (!Number.isSafeInteger(size) || size <= 0 || !/^[a-f0-9]{64}$/.test(sha256)) {
+    return res.status(400).json({ message: "Некорректное подтверждение получения прошивки" });
+  }
+  const result = await pool.query(
+    `UPDATE firmware_updates
+     SET status='received', received_at=COALESCE(received_at, NOW())
+     WHERE id=$1 AND device_id=$2 AND file_size=$3 AND sha256=$4
+       AND status IN ('pending','received')
+     RETURNING id`,
+    [req.params.id, device.id, size, sha256]
+  );
+  if (!result.rowCount) {
+    return res.status(409).json({ message: "Прошивка не найдена или контрольная сумма не совпадает" });
+  }
+  res.json({ ok: true });
+});
+
 app.get("/api/agent/v1/config", async (req, res) => {
   const device = await findDeviceByToken(req, res);
   if (!device) return;
   res.json({ heartbeat: 30000, snapshot: 60000, systemMetrics: 60000, diskMetrics: 300000 });
 });
+
+app.post(
+  "/api/devices/:id/firmware",
+  auth,
+  requireAdmin,
+  parseFirmwareBody,
+  async (req, res) => {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ message: "Выберите непустой файл прошивки" });
+    }
+
+    let fileName;
+    try {
+      fileName = decodeURIComponent(String(req.headers["x-firmware-filename"] || "")).trim();
+    } catch {
+      return res.status(400).json({ message: "Некорректное имя файла прошивки" });
+    }
+    if (!fileName || Buffer.byteLength(fileName, "utf8") > 255 ||
+        /[\\/\u0000-\u001f\u007f]/.test(fileName)) {
+      return res.status(400).json({ message: "Некорректное имя файла прошивки" });
+    }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.id)) {
+      return res.status(400).json({ message: "Некорректный идентификатор устройства" });
+    }
+
+    try {
+      const deviceResult = await pool.query(
+        `SELECT id FROM devices
+         WHERE id=$1 AND status NOT IN ('pending','rejected')
+           AND agent_token_hash IS NOT NULL AND agent_token_revoked_at IS NULL`,
+        [req.params.id]
+      );
+      if (!deviceResult.rowCount) {
+        return res.status(404).json({ message: "Устройство не найдено или Agent не активирован" });
+      }
+
+      const sha256 = crypto.createHash("sha256").update(req.body).digest("hex");
+      const result = await pool.query(
+        `INSERT INTO firmware_updates
+           (id, device_id, file_name, file_size, sha256, content, uploaded_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
+         RETURNING id, file_name, file_size, sha256, status, created_at`,
+        [uuid(), req.params.id, fileName, req.body.length, sha256, req.body, req.user.sub]
+      );
+      const update = result.rows[0];
+      res.status(201).json({
+        update: {
+          id: update.id,
+          fileName: update.file_name,
+          size: Number(update.file_size),
+          sha256: update.sha256,
+          status: update.status,
+          uploadedAt: update.created_at
+        }
+      });
+    } catch (error) {
+      console.error("[API] Firmware upload failed:", error.message);
+      res.status(500).json({ message: "Не удалось сохранить прошивку в Cloud" });
+    }
+  }
+);
 
 app.post("/api/dashboard/login", async (req, res) => {
   const login = String(req.body?.login || "").slice(0, 128);

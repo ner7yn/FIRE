@@ -90,6 +90,25 @@ export default function App() {
     }
   };
 
+  const handleFirmwareUpload = async (file) => {
+    if (!selectedDeviceId) return;
+    try {
+      await apiRequest(token, `/api/devices/${selectedDeviceId}/firmware`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Firmware-Filename": encodeURIComponent(file.name)
+        },
+        body: file
+      });
+      setDetailRefreshKey((current) => current + 1);
+      setRefreshKey((current) => current + 1);
+    } catch (error) {
+      if (error.status === 401) clearSession();
+      throw error;
+    }
+  };
+
   if (!token) return <LoginPage onLogin={handleLogin} error={loginError} />;
 
   return (
@@ -152,6 +171,7 @@ export default function App() {
             journal={journal}
             journalFilter={journalFilter}
             onJournalFilterChange={setJournalFilter}
+            onUploadFirmware={handleFirmwareUpload}
             onRefresh={() => setDetailRefreshKey((current) => current + 1)}
           />
         </section>
