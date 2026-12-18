@@ -1,0 +1,32 @@
+services:
+  asps-cloud-frontend:
+    container_name: asps-cloud-frontend
+    image: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME
+    restart: "unless-stopped"
+
+    networks:
+      - hosting
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=hosting"
+
+      - "traefik.http.services.asps-cloud-frontend.loadbalancer.server.port=80"
+
+      - "traefik.http.routers.asps-cloud-frontend-http.entrypoints=http"
+      - "traefik.http.routers.asps-cloud-frontend-http.rule=Host(`asps-cloud.turtton.ru`)"
+      - "traefik.http.routers.asps-cloud-frontend-http.service=asps-cloud-frontend"
+      - "traefik.http.routers.asps-cloud-frontend-http.priority=10"
+
+      - "traefik.http.routers.asps-cloud-frontend-https.tls=true"
+      - "traefik.http.routers.asps-cloud-frontend-https.entrypoints=https"
+      - "traefik.http.routers.asps-cloud-frontend-https.rule=Host(`asps-cloud.turtton.ru`)"
+      - "traefik.http.routers.asps-cloud-frontend-https.tls.certresolver=letsEncrypt"
+      - "traefik.http.routers.asps-cloud-frontend-https.service=asps-cloud-frontend"
+      - "traefik.http.routers.asps-cloud-frontend-https.priority=10"
+
+networks:
+  hosting:
+    external: true
+  backend:
+    external: true

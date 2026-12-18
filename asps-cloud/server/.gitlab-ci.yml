@@ -1,0 +1,35 @@
+stages:
+  - build
+  - deploy
+  - manage
+
+build:
+  stage: build
+  before_script:
+    - docker login -u gitlab-ci-token -p $CI_JOB_TOKEN $CI_REGISTRY
+  script:
+    - docker build -f Dockerfile -t $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME --pull .
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME
+  tags:
+    - shell
+
+deploy:
+  stage: deploy
+  only:
+    refs:
+      - dev
+  before_script:
+    - docker login -u gitlab-ci-token -p $CI_JOB_TOKEN $CI_REGISTRY
+  script:
+    - docker compose -f docker-compose.dev.yml pull
+    - docker compose -f docker-compose.dev.yml up -d --force-recreate
+  tags:
+    - turtton-server
+
+shutdown:
+  stage: manage
+  when: manual
+  script:
+    - docker compose -f docker-compose.dev.yml down || true
+  tags:
+    - turtton-server

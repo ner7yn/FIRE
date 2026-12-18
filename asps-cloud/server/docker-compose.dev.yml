@@ -1,0 +1,36 @@
+services:
+  backend-asps:
+    container_name: backend-asps
+    image: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME
+    restart: "unless-stopped"
+
+    environment:
+      - PORT=${PORT}
+      - NODE_ENV=${NODE_ENV}
+      - DATABASE_URL=${DATABASE_URL}
+
+    networks:
+      - hosting
+      - backend
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=hosting"
+
+      - "traefik.http.services.backend-asps.loadbalancer.server.port=3000"
+
+      - "traefik.http.routers.backend-asps-http.entrypoints=http"
+      - "traefik.http.routers.backend-asps-http.rule=Host(`backend-asps.turtton.ru`)"
+      - "traefik.http.routers.backend-asps-http.service=backend-asps"
+
+      - "traefik.http.routers.backend-asps-https.tls=true"
+      - "traefik.http.routers.backend-asps-https.entrypoints=https"
+      - "traefik.http.routers.backend-asps-https.rule=Host(`backend-asps.turtton.ru`)"
+      - "traefik.http.routers.backend-asps-https.tls.certresolver=letsEncrypt"
+      - "traefik.http.routers.backend-asps-https.service=backend-asps"
+
+networks:
+  hosting:
+    external: true
+  backend:
+    external: true

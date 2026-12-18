@@ -38,6 +38,8 @@ export default function DeviceDetails({
     );
   }
 
+
+
   const status = device.live_status || device.status;
   const latestMetric = details?.metrics?.at(-1);
   const currentCpu = latestMetric?.cpu_usage ?? device.cpu_usage;
@@ -46,7 +48,7 @@ export default function DeviceDetails({
   const currentRam = Number(ramTotal) > 0 ? (Number(ramUsed) / Number(ramTotal)) * 100 : null;
   const currentDisk = latestMetric?.disk_usage ?? device.disk_usage;
   const currentTemperature = latestMetric?.cpu_temperature ?? device.cpu_temperature;
-
+  const disabledButtonFirmware = firmwareUploading || firmwareError || status === "pending" || status === "offline" || status === "rejected";
   return (
     <section className="min-h-[420px] min-w-0 overflow-hidden rounded-xl border border-[#e7ebf2] bg-white shadow-sm">
       <div className="flex items-center justify-between gap-3 px-5 pb-4 pt-5">
@@ -108,12 +110,12 @@ export default function DeviceDetails({
                 <p className={`mb-0 mt-1 break-all text-[10px] ${firmwareError ? "text-[#a94442]" : "text-[#28704f]"}`} role={firmwareError ? "alert" : "status"}>{firmwareMessage}</p>
               )}
             </div>
-            <label className={`inline-flex min-h-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-[#2e63d3] px-3 text-xs font-semibold text-white hover:bg-[#2456bd] ${firmwareUploading ? "cursor-wait opacity-60" : ""}`}>
+            <label className={`inline-flex min-h-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-[#2e63d3] px-3 text-xs font-semibold text-white hover:bg-[#2456bd] ${disabledButtonFirmware ? "cursor-wait opacity-60" : ""}`}>
               {firmwareUploading ? "Загрузка…" : "Загрузить файл"}
               <input
                 className="sr-only"
                 type="file"
-                disabled={firmwareUploading}
+                disabled={disabledButtonFirmware}
                 onChange={async (event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
