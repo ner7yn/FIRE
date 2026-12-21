@@ -90,14 +90,15 @@ export default function App() {
     }
   };
 
-  const handleFirmwareUpload = async (file) => {
+  const handleFirmwareUpload = async (file, version) => {
     if (!selectedDeviceId) return;
     try {
       await apiRequest(token, `/api/devices/${selectedDeviceId}/firmware`, {
         method: "POST",
         headers: {
           "Content-Type": "application/octet-stream",
-          "X-Firmware-Filename": encodeURIComponent(file.name)
+          "X-Firmware-Filename": encodeURIComponent(file.name),
+          "X-Firmware-Version": String(version)
         },
         body: file
       });

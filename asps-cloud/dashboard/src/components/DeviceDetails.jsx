@@ -27,6 +27,7 @@ export default function DeviceDetails({
   const [firmwareUploading, setFirmwareUploading] = useState(false);
   const [firmwareMessage, setFirmwareMessage] = useState("");
   const [firmwareError, setFirmwareError] = useState(false);
+  const [firmwareVersion, setFirmwareVersion] = useState("");
 
   if (!device) {
     return (
@@ -48,7 +49,11 @@ export default function DeviceDetails({
   const currentRam = Number(ramTotal) > 0 ? (Number(ramUsed) / Number(ramTotal)) * 100 : null;
   const currentDisk = latestMetric?.disk_usage ?? device.disk_usage;
   const currentTemperature = latestMetric?.cpu_temperature ?? device.cpu_temperature;
-  const disabledButtonFirmware = firmwareUploading || firmwareError || status === "pending" || status === "offline" || status === "rejected";
+  const parsedFirmwareVersion = firmwareVersion === "" ? NaN : Number(firmwareVersion);
+  const validFirmwareVersion = Number.isInteger(parsedFirmwareVersion) &&
+    parsedFirmwareVersion >= 0 && parsedFirmwareVersion <= 0xffff;
+  const disabledButtonFirmware = firmwareUploading || !validFirmwareVersion ||
+    status === "pending" || status === "offline" || status === "rejected";
   return (
     <section className="min-h-[420px] min-w-0 overflow-hidden rounded-xl border border-[#e7ebf2] bg-white shadow-sm">
       <div className="flex items-center justify-between gap-3 px-5 pb-4 pt-5">
@@ -102,19 +107,33 @@ export default function DeviceDetails({
 
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e7ebf2] bg-[#f8faff] p-3">
             <div className="min-w-0">
-              <h3 className="mb-1 text-xs font-semibold">Прошивка Raspberry Pi</h3>
+              <h3 className="mb-1 text-xs font-semibold">Прошивка STM через Raspberry Pi</h3>
               <p className="m-0 text-[10px] text-[#748096]">
-                Только администратор · до 128 МБ · файл на Raspberry будет удалён через 5 минут. STM не прошивается.
+                Только администратор · .bin до 16 МиБ · передача выключена на Backend до проверки протокола; Modbus временно остановится, финальный результат STM пока не подтверждается.
               </p>
               {firmwareMessage && (
                 <p className={`mb-0 mt-1 break-all text-[10px] ${firmwareError ? "text-[#a94442]" : "text-[#28704f]"}`} role={firmwareError ? "alert" : "status"}>{firmwareMessage}</p>
               )}
             </div>
-            <label className={`inline-flex min-h-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-[#2e63d3] px-3 text-xs font-semibold text-white hover:bg-[#2456bd] ${disabledButtonFirmware ? "cursor-wait opacity-60" : ""}`}>
+            <label className="flex items-center gap-2 text-[10px] text-[#657187]">
+              Версия (0–65535)
+              <input
+                className="h-9 w-24 rounded-lg border border-[#dfe5ee] px-2 text-xs text-[#263246]"
+                type="number"
+                min="0"
+                max="65535"
+                step="1"
+                value={firmwareVersion}
+                onChange={(event) => setFirmwareVersion(event.target.value)}
+                disabled={firmwareUploading}
+              />
+            </label>
+            <label className={`inline-flex min-h-9 shrink-0 items-center justify-center rounded-lg bg-[#2e63d3] px-3 text-xs font-semibold text-white hover:bg-[#2456bd] ${disabledButtonFirmware ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}>
               {firmwareUploading ? "Загрузка…" : "Загрузить файл"}
               <input
                 className="sr-only"
                 type="file"
+                accept=".bin,application/octet-stream"
                 disabled={disabledButtonFirmware}
                 onChange={async (event) => {
                   const file = event.target.files?.[0];
@@ -124,11 +143,17 @@ export default function DeviceDetails({
                   setFirmwareMessage("");
                   setFirmwareError(false);
                   try {
-                    if (file.size === 0 || file.size > 128 * 1024 * 1024) {
-                      throw new Error("Размер файла должен быть от 1 байта до 128 МБ");
+                    if (!validFirmwareVersion) {
+                      throw new Error("Укажите версию прошивки от 0 до 65535");
                     }
-                    await onUploadFirmware(file);
-                    setFirmwareMessage(`${file.name}: файл отправлен в Cloud, ожидается Raspberry.`);
+                    if (file.size === 0 || file.size > 16 * 1024 * 1024) {
+                      throw new Error("Размер файла должен быть от 1 байта до 16 МиБ");
+                    }
+                    if (!file.name.toLowerCase().endsWith(".bin")) {
+                      throw new Error("Для обновления STM требуется бинарный файл .bin");
+                    }
+                    await onUploadFirmware(file, parsedFirmwareVersion);
+                    setFirmwareMessage(`${file.name}: версия ${parsedFirmwareVersion} отправлена в Cloud.`);
                   } catch (error) {
                     setFirmwareMessage(error.message || "Не удалось загрузить файл");
                     setFirmwareError(true);
